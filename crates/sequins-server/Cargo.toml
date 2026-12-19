@@ -37,6 +37,7 @@ opentelemetry-proto = { workspace = true }
 # gRPC and Protobuf
 tonic = { workspace = true }
 prost = { workspace = true }
+flate2 = "1.1"
 
 [dev-dependencies]
 tower = { workspace = true }

@@ -62,10 +62,97 @@ impl QueryStats {
 // ── IPC helpers ───────────────────────────────────────────────────────────────
 
 /// Serialize a RecordBatch to Arrow IPC stream bytes.
+/// Compact sliced `Utf8View` / `BinaryView` columns whose underlying variadic
+/// data buffers are significantly larger than the referenced string bytes (e.g.,
+/// after `LIMIT` slices a large batch), preventing 100 MiB+ Arrow IPC blowups.
+fn compact_oversized_views(batch: &RecordBatch) -> Option<RecordBatch> {
+    use arrow::array::{Array, ArrayRef, BinaryViewArray, StringViewArray};
+    use arrow::datatypes::DataType;
+
+    let mut needs_gc = false;
+    for col in batch.columns() {
+        match col.data_type() {
+            DataType::Utf8View => {
+                if let Some(sv) = col.as_any().downcast_ref::<StringViewArray>() {
+                    let buf_bytes: usize = sv.data_buffers().iter().map(|b| b.len()).sum();
+                    if buf_bytes > 4096 {
+                        let ref_bytes: usize = sv
+                            .views()
+                            .iter()
+                            .map(|v| {
+                                let len = (*v as u32) as usize;
+                                if len > 12 {
+                                    len
+                                } else {
+                                    0
+                                }
+                            })
+                            .sum();
+                        if buf_bytes > ref_bytes.saturating_mul(2).saturating_add(4096) {
+                            needs_gc = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            DataType::BinaryView => {
+                if let Some(bv) = col.as_any().downcast_ref::<BinaryViewArray>() {
+                    let buf_bytes: usize = bv.data_buffers().iter().map(|b| b.len()).sum();
+                    if buf_bytes > 4096 {
+                        let ref_bytes: usize = bv
+                            .views()
+                            .iter()
+                            .map(|v| {
+                                let len = (*v as u32) as usize;
+                                if len > 12 {
+                                    len
+                                } else {
+                                    0
+                                }
+                            })
+                            .sum();
+                        if buf_bytes > ref_bytes.saturating_mul(2).saturating_add(4096) {
+                            needs_gc = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !needs_gc {
+        return None;
+    }
+
+    let new_cols: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(|col| match col.data_type() {
+            DataType::Utf8View => col
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .map(|sv| Arc::new(sv.gc()) as ArrayRef)
+                .unwrap_or_else(|| Arc::clone(col)),
+            DataType::BinaryView => col
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .map(|bv| Arc::new(bv.gc()) as ArrayRef)
+                .unwrap_or_else(|| Arc::clone(col)),
+            _ => Arc::clone(col),
+        })
+        .collect();
+
+    RecordBatch::try_new(batch.schema(), new_cols).ok()
+}
+
 pub fn batch_to_ipc(batch: &RecordBatch) -> Vec<u8> {
+    let compacted = compact_oversized_views(batch);
+    let target = compacted.as_ref().unwrap_or(batch);
     let mut buf = Vec::new();
-    if let Ok(mut writer) = arrow::ipc::writer::StreamWriter::try_new(&mut buf, &batch.schema()) {
-        let _ = writer.write(batch);
+    if let Ok(mut writer) = arrow::ipc::writer::StreamWriter::try_new(&mut buf, &target.schema()) {
+        let _ = writer.write(target);
         let _ = writer.finish();
     }
     buf

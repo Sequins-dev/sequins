@@ -8,6 +8,63 @@ use arrow::datatypes::Schema;
 use object_store::path::Path as ObjectPath;
 use std::sync::Arc;
 
+/// Zero-copy lowering of Arrow `Map<K, V>` columns (e.g. `_overflow_attrs`) to
+/// `List<Struct<key: K, value: V>>` so Vortex 0.76 can encode and persist them
+/// without dropping batches. Restored back to `Map` on read in `sequins-datafusion-backend`.
+fn lower_map_columns_for_vortex(batch: RecordBatch) -> Result<RecordBatch> {
+    use arrow::array::{ListArray, MapArray};
+    use arrow::datatypes::{DataType, Field};
+
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Map(_, _)))
+    {
+        return Ok(batch);
+    }
+
+    let mut new_fields = Vec::with_capacity(schema.fields().len());
+    let mut new_cols = Vec::with_capacity(batch.num_columns());
+
+    for (field, col) in schema.fields().iter().zip(batch.columns().iter()) {
+        if let DataType::Map(entries_field, _) = field.data_type() {
+            let map_arr = col
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| Error::Storage("Expected MapArray for Map column".to_string()))?;
+            let (entries_f, offsets, entries_struct, nulls, _ordered) =
+                map_arr.clone().into_parts();
+            let list_arr = ListArray::try_new(
+                entries_f.clone(),
+                offsets,
+                Arc::new(entries_struct) as ArrayRef,
+                nulls,
+            )
+            .map_err(|e| Error::Storage(format!("Failed to lower Map to List for Vortex: {e}")))?;
+            new_fields.push(Arc::new(
+                Field::new(
+                    field.name(),
+                    DataType::List(entries_field.clone()),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            ));
+            new_cols.push(Arc::new(list_arr) as ArrayRef);
+        } else {
+            new_fields.push(Arc::clone(field));
+            new_cols.push(Arc::clone(col));
+        }
+    }
+
+    let new_schema = Arc::new(Schema::new_with_metadata(
+        new_fields,
+        schema.metadata().clone(),
+    ));
+    RecordBatch::try_new(new_schema, new_cols)
+        .map_err(|e| Error::Storage(format!("Failed to build Vortex-lowered RecordBatch: {e}")))
+}
+
 impl ColdTier {
     /// Write a `RecordBatch` as a Vortex file.
     ///
@@ -79,12 +136,13 @@ impl ColdTier {
             inner_strategy
         };
 
+        // Lower any `Map<K, V>` columns (e.g. `_overflow_attrs`) to zero-copy
+        // `List<Struct<key, value>>` so Vortex 0.76 encodes them losslessly.
+        let batch = lower_map_columns_for_vortex(batch)?;
+
         // Convert the Arrow schema + batch to Vortex. `DType::from_arrow` *panics*
-        // (rather than returning an error) on Arrow types Vortex can't represent —
-        // notably the `Map<Utf8, LargeBinary>` overflow-attributes column. A panic on
-        // a background flush worker unwinds the task and can leave shared runtime state
-        // wedged (starving unrelated work, e.g. app-state reads), so contain it here
-        // and surface a normal error: this batch simply isn't flushed to cold.
+        // (rather than returning an error) on Arrow types Vortex can't represent.
+        // Contain any panic here and surface a normal error.
         let arrow_schema = batch.schema();
         let (dtype, vortex_array) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let dtype = DType::from_arrow(arrow_schema);
@@ -247,9 +305,8 @@ mod tests {
     }
 
     /// A batch carrying a `Map<Utf8, LargeBinary>` column (the shape of the
-    /// `_overflow_attrs` overflow-attributes column) must fail the cold write with a
-    /// normal `Err` — Vortex *panics* on that Arrow type, and an uncontained panic on
-    /// a flush worker can wedge the shared runtime. See `write_record_batch_at`.
+    /// `_overflow_attrs` overflow-attributes column) is lowered zero-copy to
+    /// `List<Struct<key, value>>` and written cleanly to Vortex without panicking.
     #[tokio::test]
     async fn test_unsupported_map_schema_returns_err_not_panic() {
         use arrow::array::{Int64Array, LargeBinaryBuilder, MapBuilder, StringBuilder};
@@ -268,15 +325,11 @@ mod tests {
         let schema = batch.schema();
 
         let (cold, _tmp) = crate::test_helpers::create_test_cold_tier().await;
-        let result = cold
-            .write_record_batch_at(batch, schema, "spans/unsupported.vortex", None)
-            .await;
-        let err = result.expect_err("a Map column Vortex can't encode must return Err, not panic");
-        assert!(
-            err.is_unsupported_for_cold(),
-            "must be the permanent UnsupportedForCold variant (so the hot tier drops \
-             it instead of retaining → OOM), got {err:?}"
-        );
+        let base = crate::store_base_path(&cold.config.uri);
+        let path = format!("{base}/spans/map_lowered.vortex");
+        cold.write_record_batch_at(batch, schema, &path, None)
+            .await
+            .expect("Map column should be lowered to List<Struct> and written cleanly to Vortex");
     }
 
     #[test]

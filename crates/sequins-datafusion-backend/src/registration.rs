@@ -342,16 +342,211 @@ async fn build_cold_provider(
         return Ok(None);
     }
 
+    let cold_schema = lower_map_schema(schema);
     let config = ListingTableConfig::new(cold_url)
         .with_listing_options(options)
-        .with_schema(schema.clone());
+        .with_schema(cold_schema.clone());
     let cold_table = ListingTable::try_new(config).map_err(|e| {
         exec_err(format!(
             "Failed to create ListingTable for {}: {}",
             def.table_name, e
         ))
     })?;
-    Ok(Some(Arc::new(cold_table)))
+    if schema_has_map(schema) {
+        Ok(Some(Arc::new(MapRestoreTableProvider {
+            inner: Arc::new(cold_table),
+            logical_schema: schema.clone(),
+        })))
+    } else {
+        Ok(Some(Arc::new(cold_table)))
+    }
+}
+
+fn schema_has_map(schema: &SchemaRef) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), arrow::datatypes::DataType::Map(_, _)))
+}
+
+fn lower_map_schema(schema: &SchemaRef) -> SchemaRef {
+    use arrow::datatypes::{DataType, Field, Schema};
+    if !schema_has_map(schema) {
+        return schema.clone();
+    }
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|f| match f.data_type() {
+            DataType::Map(entries_field, _) => Arc::new(
+                Field::new(
+                    f.name(),
+                    DataType::List(entries_field.clone()),
+                    f.is_nullable(),
+                )
+                .with_metadata(f.metadata().clone()),
+            ),
+            _ => Arc::clone(f),
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// Zero-copy `TableProvider` adapter that restores `List<Struct<key, value>>` columns
+/// stored in Vortex cold files back into Arrow `Map<K, V>` when a query projects them.
+/// When no `Map` column is projected, returns the inner `ExecutionPlan` directly with
+/// zero runtime overhead.
+#[derive(Debug)]
+struct MapRestoreTableProvider {
+    inner: Arc<dyn TableProvider>,
+    logical_schema: SchemaRef,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for MapRestoreTableProvider {
+    fn schema(&self) -> SchemaRef {
+        self.logical_schema.clone()
+    }
+
+    fn table_type(&self) -> datafusion::datasource::TableType {
+        self.inner.table_type()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::logical_expr::Expr],
+    ) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        self.inner.supports_filters_pushdown(filters)
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion::logical_expr::Expr],
+        limit: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let plan = self.inner.scan(state, projection, filters, limit).await?;
+        let projected_logical = match projection {
+            Some(indices) => Arc::new(self.logical_schema.project(indices)?),
+            None => self.logical_schema.clone(),
+        };
+        if !schema_has_map(&projected_logical) {
+            return Ok(plan);
+        }
+        Ok(Arc::new(MapRestoreExec::new(plan, projected_logical)))
+    }
+}
+
+#[derive(Debug)]
+struct MapRestoreExec {
+    input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    schema: SchemaRef,
+    properties: Arc<datafusion::physical_plan::PlanProperties>,
+}
+
+impl MapRestoreExec {
+    fn new(input: Arc<dyn datafusion::physical_plan::ExecutionPlan>, schema: SchemaRef) -> Self {
+        let in_props = input.properties();
+        let eq = datafusion::physical_expr::EquivalenceProperties::new(schema.clone());
+        let properties = Arc::new(datafusion::physical_plan::PlanProperties::new(
+            eq,
+            in_props.partitioning.clone(),
+            in_props.emission_type,
+            in_props.boundedness,
+        ));
+        Self {
+            input,
+            schema,
+            properties,
+        }
+    }
+}
+
+impl datafusion::physical_plan::DisplayAs for MapRestoreExec {
+    fn fmt_as(
+        &self,
+        _t: datafusion::physical_plan::DisplayFormatType,
+        f: &mut std::fmt::Formatter,
+    ) -> std::fmt::Result {
+        write!(f, "MapRestoreExec")
+    }
+}
+
+impl datafusion::physical_plan::ExecutionPlan for MapRestoreExec {
+    fn name(&self) -> &str {
+        "MapRestoreExec"
+    }
+
+    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Ok(Arc::new(MapRestoreExec::new(
+            children[0].clone(),
+            self.schema.clone(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
+        use arrow::array::{ArrayRef, ListArray, MapArray, StructArray};
+        use arrow::datatypes::DataType;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use futures::StreamExt;
+
+        let inner_stream = self.input.execute(partition, context)?;
+        let out_schema = self.schema.clone();
+        let mapped = inner_stream.map(move |res| {
+            let batch = res?;
+            let mut cols = Vec::with_capacity(batch.num_columns());
+            for (field, col) in out_schema.fields().iter().zip(batch.columns().iter()) {
+                if let DataType::Map(entries_field, keys_sorted) = field.data_type() {
+                    if let Some(list_arr) = col.as_any().downcast_ref::<ListArray>() {
+                        let (_lf, offsets, values, nulls) = list_arr.clone().into_parts();
+                        let struct_arr = values
+                            .as_any()
+                            .downcast_ref::<StructArray>()
+                            .ok_or_else(|| {
+                                datafusion::error::DataFusionError::Internal(
+                                    "Expected StructArray inside lowered Map ListArray".to_string(),
+                                )
+                            })?
+                            .clone();
+                        let map_arr = MapArray::try_new(
+                            entries_field.clone(),
+                            offsets,
+                            struct_arr,
+                            nulls,
+                            *keys_sorted,
+                        )?;
+                        cols.push(Arc::new(map_arr) as ArrayRef);
+                        continue;
+                    }
+                }
+                cols.push(Arc::clone(col));
+            }
+            Ok(arrow::array::RecordBatch::try_new(
+                out_schema.clone(),
+                cols,
+            )?)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            mapped,
+        )))
+    }
 }
 
 #[cfg(test)]
