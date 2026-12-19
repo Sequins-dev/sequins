@@ -255,6 +255,22 @@ impl HotTier {
         }
     }
 
+    /// Force-flush every signal chain's pending hot batches to cold storage.
+    /// Returns `(batches_flushed, rows_flushed)`.
+    pub async fn flush_all(&self) -> (usize, usize) {
+        let mut batches_flushed = 0usize;
+        let mut rows_flushed = 0usize;
+        for signal in SignalType::all() {
+            let rows = self.chain(signal).row_count();
+            if rows > 0 {
+                self.chain(signal).flush_all().await;
+                batches_flushed += 1;
+                rows_flushed += rows;
+            }
+        }
+        (batches_flushed, rows_flushed)
+    }
+
     /// Returns `true` if this metric ID is newly seen and has been recorded.
     ///
     /// Like `register_resource` / `register_scope`, this is idempotent:

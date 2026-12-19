@@ -6388,6 +6388,7 @@ dependencies = [
  "async-trait",
  "axum 0.7.9",
  "bytes",
+ "flate2",
  "futures",
  "opentelemetry-proto",
  "prost 0.14.4",

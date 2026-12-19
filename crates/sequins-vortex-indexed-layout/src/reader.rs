@@ -266,6 +266,16 @@ fn collect_predicates(expr: &Expression, out: &mut CompanionPredicates) {
     }
 }
 
+/// Safely extract a UTF-8 string value from a Vortex scalar, returning `None`
+/// for non-UTF8 dtypes (e.g. integers like `status = 2`) or null values instead
+/// of panicking inside `Scalar::as_utf8()`.
+fn scalar_as_utf8_string(scalar: &vortex::scalar::Scalar) -> Option<String> {
+    if !matches!(scalar.dtype(), DType::Utf8(_)) {
+        return None;
+    }
+    Some(scalar.as_utf8().value()?.as_str().to_string())
+}
+
 /// Extract the search text from an ILIKE expression, if one is present.
 ///
 /// Looks for expressions of the form `<column> ILIKE '%text%'` (case-insensitive
@@ -286,7 +296,7 @@ fn extract_ilike_text(expr: &Expression) -> Option<String> {
     let scalar: &vortex::scalar::Scalar = pattern_expr.as_opt::<Literal>()?;
 
     // Extract the string value
-    let text = scalar.as_utf8().value()?.as_str().to_string();
+    let text = scalar_as_utf8_string(scalar)?;
 
     // Strip leading and trailing '%' wildcards and return the inner text
     let text = text.trim_matches('%');
@@ -317,15 +327,15 @@ fn extract_equality_predicate(expr: &Expression) -> Option<(String, String)> {
 
     // Try field = literal
     if let (Some(field_name), Some(scalar)) = (lhs.as_opt::<GetItem>(), rhs.as_opt::<Literal>()) {
-        if let Some(buf) = scalar.as_utf8().value() {
-            return Some((field_name.to_string(), buf.as_str().to_string()));
+        if let Some(value) = scalar_as_utf8_string(scalar) {
+            return Some((field_name.to_string(), value));
         }
     }
 
     // Try literal = field (reversed)
     if let (Some(field_name), Some(scalar)) = (rhs.as_opt::<GetItem>(), lhs.as_opt::<Literal>()) {
-        if let Some(buf) = scalar.as_utf8().value() {
-            return Some((field_name.to_string(), buf.as_str().to_string()));
+        if let Some(value) = scalar_as_utf8_string(scalar) {
+            return Some((field_name.to_string(), value));
         }
     }
 
@@ -385,5 +395,23 @@ mod tests {
         let equalities = vec![("trace_id".to_string(), "trace-1".to_string())];
 
         assert!(bloom_may_match_equalities(&bloom, &equalities));
+    }
+
+    #[test]
+    fn extract_equality_predicate_ignores_non_utf8_literals() {
+        use vortex::array::expr::{eq, get_item, lit, root};
+        use vortex::scalar::Scalar;
+
+        let int_eq = eq(get_item("status", root()), lit(Scalar::from(2u8)));
+        assert_eq!(extract_equality_predicate(&int_eq), None);
+
+        let rev_int_eq = eq(lit(Scalar::from(2u8)), get_item("status", root()));
+        assert_eq!(extract_equality_predicate(&rev_int_eq), None);
+
+        let str_eq = eq(get_item("trace_id", root()), lit(Scalar::from("abc")));
+        assert_eq!(
+            extract_equality_predicate(&str_eq),
+            Some(("trace_id".to_string(), "abc".to_string()))
+        );
     }
 }

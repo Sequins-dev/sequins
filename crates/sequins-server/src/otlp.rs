@@ -411,12 +411,19 @@ where
         .unwrap_or("application/json")
         .to_owned();
 
+    let content_encoding = parts
+        .headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
     let accept = parts
         .headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok());
 
-    let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+    let raw_bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => {
             let msg = e.to_string();
@@ -428,6 +435,34 @@ where
             };
             return (status, msg).into_response();
         }
+    };
+
+    let bytes = if content_encoding == "gzip" {
+        use std::io::Read;
+        let decoder = flate2::read::GzDecoder::new(raw_bytes.as_ref());
+        let mut out = Vec::new();
+        match decoder
+            .take((MAX_BODY_BYTES as u64) + 1)
+            .read_to_end(&mut out)
+        {
+            Ok(_) if out.len() > MAX_BODY_BYTES => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Decompressed gzip body exceeds maximum size",
+                )
+                    .into_response();
+            }
+            Ok(_) => Bytes::from(out),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Failed to decompress gzip body: {}", e),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        raw_bytes
     };
 
     let req: Req = match decode_request(&content_type, &bytes) {

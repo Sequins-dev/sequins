@@ -476,7 +476,7 @@ pub async fn compaction_loop(
         // Force-flush the entire chain to cold on request (checkpoint of
         // low-volume content-addressed chains), then acknowledge.
         if let CompactionSignal::FlushAll(done) = signal {
-            drain_to_cold(&head, &cold_writer_fn).await;
+            drain_to_cold(&head, &schema, &cold_writer_fn).await;
             let _ = done.send(());
             continue;
         }
@@ -507,8 +507,11 @@ pub async fn compaction_loop(
                 None => continue, // Y is the tail — nothing to merge into
             };
 
-            // Skip if Z is already complete: do not enlarge a complete node.
-            if z_ref.complete.load(Ordering::Acquire) {
+            // Skip if Z is already complete or either node is already flushed.
+            if z_ref.complete.load(Ordering::Acquire)
+                || y_ref.flushed.load(Ordering::Acquire)
+                || z_ref.flushed.load(Ordering::Acquire)
+            {
                 continue;
             }
 
@@ -523,6 +526,8 @@ pub async fn compaction_loop(
 
         // --- Phase 2: merge (CPU-bound, off the async runtime) ---
         let schema_clone = schema.clone();
+        let y_batch_id = Arc::clone(&y_batch);
+        let z_batch_id = Arc::clone(&z_batch);
         let merged_batch = match tokio::task::spawn_blocking(move || {
             concat_batches(&schema_clone, [y_batch.as_ref(), z_batch.as_ref()])
         })
@@ -543,25 +548,46 @@ pub async fn compaction_loop(
         let merged_batch = Arc::new(merged_batch);
         let merged_meta = BatchMeta::merge(&y_meta, &z_meta);
 
-        // --- Phase 3 + 4: re-traverse, CAS, optional cold flush ---
-        // All epoch guard operations are enclosed in a sync block so that no
-        // guard or Shared<> pointer is live across any await point.
+        // --- Phase 3 + 4: re-locate exact (pred, Y, Z) by Arc identity, CAS, optional cold flush ---
+        // Concurrent pushes prepend at `head`, shifting X/Y/Z down the chain while
+        // `spawn_blocking` runs. Walking from `head` to match `(y_batch_id, z_batch_id)`
+        // ensures we replace the exact two merged nodes and never duplicate or drop rows.
         let flush_args: Option<(Arc<RecordBatch>, BatchMeta)> = {
             let guard = epoch::pin();
 
-            let x_ptr = head.load(Ordering::Acquire, &guard);
-            let x_ref = match unsafe { x_ptr.as_ref() } {
-                Some(r) => r,
-                None => continue,
-            };
+            let mut cur_ptr = head.load(Ordering::Acquire, &guard);
+            let mut found_pred: Option<&BatchNode> = None;
+            let mut found_y = Shared::null();
+            let mut found_z = Shared::null();
 
-            let y_ptr = x_ref.next.load(Ordering::Acquire, &guard);
-            let y_ref = match unsafe { y_ptr.as_ref() } {
-                Some(r) => r,
-                None => continue,
-            };
+            while let Some(cur_ref) = unsafe { cur_ptr.as_ref() } {
+                let y_ptr = cur_ref.next.load(Ordering::Acquire, &guard);
+                let Some(y_ref) = (unsafe { y_ptr.as_ref() }) else {
+                    break;
+                };
+                if Arc::ptr_eq(&y_ref.batch, &y_batch_id) {
+                    let z_ptr = y_ref.next.load(Ordering::Acquire, &guard);
+                    if let Some(z_ref) = unsafe { z_ptr.as_ref() } {
+                        if Arc::ptr_eq(&z_ref.batch, &z_batch_id)
+                            && !z_ref.complete.load(Ordering::Acquire)
+                            && !y_ref.flushed.load(Ordering::Acquire)
+                            && !z_ref.flushed.load(Ordering::Acquire)
+                        {
+                            found_pred = Some(cur_ref);
+                            found_y = y_ptr;
+                            found_z = z_ptr;
+                        }
+                    }
+                    break;
+                }
+                cur_ptr = y_ptr;
+            }
 
-            let z_ptr = y_ref.next.load(Ordering::Acquire, &guard);
+            let Some(pred_ref) = found_pred else {
+                continue;
+            };
+            let y_ptr = found_y;
+            let z_ptr = found_z;
             let z_ref = match unsafe { z_ptr.as_ref() } {
                 Some(r) => r,
                 None => continue,
@@ -577,18 +603,21 @@ pub async fn compaction_loop(
                 flushed: AtomicBool::new(false),
             });
 
-            // CAS X.next: replace Y with merged.
-            match x_ref.next.compare_exchange(
+            // CAS pred.next: replace Y with merged.
+            match pred_ref.next.compare_exchange(
                 y_ptr,
                 merged_node,
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 &guard,
             ) {
-                Ok(_) => unsafe {
-                    guard.defer_destroy(y_ptr);
-                    guard.defer_destroy(z_ptr);
-                },
+                Ok(_) => {
+                    unsafe {
+                        guard.defer_destroy(y_ptr);
+                        guard.defer_destroy(z_ptr);
+                    }
+                    guard.flush();
+                }
                 Err(_) => {
                     // Structure changed — skip this round.
                     continue;
@@ -601,7 +630,7 @@ pub async fn compaction_loop(
             // node in the chain (write-then-evict, not evict-then-write).
             let mut maybe_flush: Option<(Arc<RecordBatch>, BatchMeta)> = None;
             if is_complete {
-                let merged_ptr = x_ref.next.load(Ordering::Acquire, &guard);
+                let merged_ptr = pred_ref.next.load(Ordering::Acquire, &guard);
                 if let Some(merged_ref) = unsafe { merged_ptr.as_ref() } {
                     let successor = merged_ref.next.load(Ordering::Acquire, &guard);
                     if let Some(succ_ref) = unsafe { successor.as_ref() } {
@@ -676,6 +705,7 @@ fn evict_flushed_node(
                             .is_ok()
                     {
                         unsafe { guard.defer_destroy(succ) };
+                        guard.flush();
                     }
                 }
             }
@@ -693,7 +723,11 @@ fn evict_flushed_node(
 /// are left in place — only the sub-list starting at the snapshotted head node
 /// is detached. If any cold write fails, nothing is detached (retried on the
 /// next flush). Write-then-detach, so data is never dropped before it is durable.
-async fn drain_to_cold(head: &Arc<Atomic<BatchNode>>, cold_writer_fn: &Option<ColdWriterFn>) {
+async fn drain_to_cold(
+    head: &Arc<Atomic<BatchNode>>,
+    schema: &SchemaRef,
+    cold_writer_fn: &Option<ColdWriterFn>,
+) {
     // Phase 1: snapshot (batch, meta) for every reachable node. Only `Arc` and
     // plain data cross the later await — no `!Send` raw pointers.
     let items: Vec<(Arc<RecordBatch>, BatchMeta)> = {
@@ -701,7 +735,9 @@ async fn drain_to_cold(head: &Arc<Atomic<BatchNode>>, cold_writer_fn: &Option<Co
         let mut out = Vec::new();
         let mut cur = head.load(Ordering::Acquire, &guard);
         while let Some(node) = unsafe { cur.as_ref() } {
-            out.push((Arc::clone(&node.batch), node.meta.clone()));
+            if !node.flushed.load(Ordering::Acquire) {
+                out.push((Arc::clone(&node.batch), node.meta.clone()));
+            }
             cur = node.next.load(Ordering::Acquire, &guard);
         }
         out
@@ -710,12 +746,35 @@ async fn drain_to_cold(head: &Arc<Atomic<BatchNode>>, cold_writer_fn: &Option<Co
         return;
     }
 
-    // Phase 2: write every batch to cold; abort the detach if any write fails.
+    // Phase 2: coalesce pending hot batches into a single batch and write once
+    // to cold storage (matching single-file-per-flush behavior). Abort detach if
+    // the cold write fails.
     if let Some(writer) = cold_writer_fn {
-        for (batch, meta) in &items {
-            if !writer(Arc::clone(batch), meta.max_wal_seq).await {
-                return;
+        let max_seq = items.iter().map(|(_, m)| m.max_wal_seq).max().unwrap_or(0);
+        let merged = if items.len() == 1 {
+            Arc::clone(&items[0].0)
+        } else {
+            let schema_clone = schema.clone();
+            let batches: Vec<Arc<RecordBatch>> =
+                items.iter().rev().map(|(b, _)| Arc::clone(b)).collect();
+            match tokio::task::spawn_blocking(move || {
+                concat_batches(&schema_clone, batches.iter().map(|b| b.as_ref()))
+            })
+            .await
+            {
+                Ok(Ok(b)) => Arc::new(b),
+                Ok(Err(e)) => {
+                    tracing::warn!("drain_to_cold: concat_batches failed: {e}");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("drain_to_cold: spawn_blocking panicked: {e}");
+                    return;
+                }
             }
+        };
+        if !writer(merged, max_seq).await {
+            return;
         }
     }
 
@@ -779,6 +838,7 @@ async fn drain_to_cold(head: &Arc<Atomic<BatchNode>>, cold_writer_fn: &Option<Co
             unsafe { guard.defer_destroy(cur) };
             cur = nxt;
         }
+        guard.flush();
     }
 }
 

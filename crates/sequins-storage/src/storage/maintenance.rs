@@ -15,9 +15,10 @@ impl Storage {
     ///
     /// Returns an error if any maintenance step fails.
     pub async fn run_maintenance_internal(&self) -> Result<MaintenanceStats> {
+        let (batches_flushed, entries_evicted) = self.hot_tier.flush_all().await;
         Ok(MaintenanceStats {
-            entries_evicted: 0,
-            batches_flushed: 0,
+            entries_evicted,
+            batches_flushed,
         })
     }
 
